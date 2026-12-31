@@ -1,0 +1,18 @@
+[package]
+name = "panelcoint-cli"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/deluair/panelcoint-rs"
+description = "Panel time series econometrics (cli)"
+
+[dependencies]
+panelcoint-core = { path = "../panelcoint-core" }
+
+[[bin]]
+name = "panelcoint"
+path = "src/main.rs"
+
+[[bin]]
+name = "kernel"
+path = "../../benchmarks/kernel.rs"

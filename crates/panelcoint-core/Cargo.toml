@@ -1,0 +1,11 @@
+[package]
+name = "panelcoint-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/deluair/panelcoint-rs"
+description = "Panel time series econometrics (core)"
+
+[dependencies]
+nalgebra = { version = "0.33", default-features = false, features = ["std"] }
+rayon = "1"
