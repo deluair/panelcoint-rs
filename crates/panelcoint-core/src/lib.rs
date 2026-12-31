@@ -4,6 +4,7 @@ use rayon::prelude::*;
 pub mod cointegration;
 pub mod diagnostics;
 pub mod ecm;
+pub mod input;
 pub mod longrun;
 pub mod roots;
 pub type Result<T> = std::result::Result<T, &'static str>;
@@ -48,8 +49,9 @@ impl Panel {
             self.0
                 .iter()
                 .map(|u| {
-                    let cut =
-                        |x: &Vec<f64>| x[(a - u.start) as usize..(b - u.start) as usize].to_vec();
+                    let cut = |x: &Vec<f64>| {
+                        x[u.start.abs_diff(a) as usize..u.start.abs_diff(b) as usize].to_vec()
+                    };
                     Unit {
                         start: a,
                         y: cut(&u.y),
@@ -68,7 +70,7 @@ impl Panel {
 }
 impl Unit {
     fn end(&self) -> i32 {
-        self.start + self.y.len() as i32
+        (self.start as i64 + self.y.len() as i64) as i32
     }
     fn design(&self) -> M<f64> {
         M::from_fn(self.y.len(), self.x.len(), |i, j| self.x[j][i])
@@ -79,6 +81,8 @@ fn diff(x: &[f64]) -> Vec<f64> {
 }
 fn center(mut x: M<f64>) -> M<f64> {
     for mut c in x.column_iter_mut() {
+        let origin = c[0];
+        c.add_scalar_mut(-origin);
         let m = c.mean();
         c.add_scalar_mut(-m);
     }
@@ -117,23 +121,40 @@ fn fit(y: &[f64], x: &M<f64>) -> Result<Fit> {
     if n <= k || k == 0 || n != y.len() {
         return Err("insufficient regression observations");
     }
-    let (q, r) = x.clone().qr().unpack();
+    // Scale first so that rank decisions do not depend on units of measurement.
+    let mut design = x.clone();
+    let mut scales = V::zeros(k);
+    for (j, mut c) in design.column_iter_mut().enumerate() {
+        scales[j] = pos(c.amax())?;
+        c /= scales[j];
+    }
+    let (q, r, pivots) = design.col_piv_qr().unpack();
     for j in 0..k {
-        if r[(j, j)].abs() <= 1e-12 * x.column(j).norm() {
+        if r[(j, j)].abs() <= 1e-12 * r[(0, 0)].abs() {
             return Err("rank deficient design");
         }
     }
-    let ri = r.try_inverse().ok_or("singular regression")?;
+    let mut ri = r
+        .solve_upper_triangular(&M::identity(k, k))
+        .ok_or("singular regression")?;
+    pivots.inv_permute_rows(&mut ri);
+    for (mut row, scale) in ri.row_iter_mut().zip(scales.iter()) {
+        row /= *scale;
+    }
     let y = V::from_column_slice(y);
     let b = &ri * (q.transpose() * &y);
+    let scale = y.norm();
     let e = y - x * &b;
-    let s2 = pos(e.norm_squared() / (n - k) as f64)?;
-    Ok(Fit {
-        b,
-        e,
-        s2,
-        cov: &ri * ri.transpose() * s2,
-    })
+    let rss = e.norm_squared();
+    if rss.sqrt() <= scale * (n as f64) * f64::EPSILON {
+        return Err("no residual variation above rounding error");
+    }
+    let s2 = pos(rss / (n - k) as f64)?;
+    let cov = &ri * ri.transpose() * s2;
+    if !cov.iter().chain(b.iter()).all(|v| v.is_finite()) || cov.diagonal().min() <= 0. {
+        return Err("nonfinite or underflowed regression");
+    }
+    Ok(Fit { b, e, s2, cov })
 }
 fn hac(z: &M<f64>, bw: usize) -> (M<f64>, M<f64>) {
     let n = z.nrows();

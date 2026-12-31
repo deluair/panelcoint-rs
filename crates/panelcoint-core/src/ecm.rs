@@ -68,12 +68,16 @@ pub fn test(panel: &Panel, settings: Ecm) -> Result<Westerlund> {
         time += t as f64;
     }
     let alpha = g / pos(h)?;
-    Ok(Westerlund {
+    let result = Westerlund {
         g_tau: gt / n,
         g_alpha: ga / n,
         p_tau: alpha * (h * n / pos(s)?).sqrt(),
         p_alpha: alpha * time / n,
-    })
+    };
+    if !result.values().iter().all(|v| v.is_finite()) {
+        return Err("nonfinite ECM statistic");
+    }
+    Ok(result)
 }
 struct Generator {
     innov: M<f64>,
@@ -96,6 +100,21 @@ impl Generator {
                 ar.set_column(j, &a.b);
                 innov.set_column(j, &a.e)
             }
+            // First block row is [A1 ... Ap]. Lower blocks shift lagged changes.
+            let mut companion = M::zeros(p * k, p * k);
+            companion.rows_mut(0, k).copy_from(&ar.transpose());
+            for i in k..p * k {
+                companion[(i, i - k)] = 1.;
+            }
+            let schur = nalgebra::linalg::Schur::try_new(companion, f64::EPSILON, 10000)
+                .ok_or("sieve stability check did not converge")?;
+            if schur
+                .complex_eigenvalues()
+                .iter()
+                .any(|v| !v.norm().is_finite() || v.norm() >= 1.)
+            {
+                return Err("nonstationary sieve VAR in differences");
+            }
         }
         Ok(Self {
             innov: center(innov),
@@ -103,35 +122,36 @@ impl Generator {
             initial: d.rows(0, p).into_owned(),
         })
     }
-    fn sample(&self, indices: &[usize]) -> Result<Unit> {
+    fn sample(&self, indices: &[usize], u: &mut Unit, d: &mut M<f64>) -> Result<()> {
         let p = self.initial.nrows();
         let k = self.innov.ncols();
-        let mut d = M::zeros(indices.len() + p, k);
-        d.rows_mut(0, p).copy_from(&self.initial);
-        for (i, &r) in indices.iter().enumerate() {
-            for j in 0..k {
-                let mut v = self.innov[(r, j)];
-                for l in 0..self.ar.nrows() {
-                    v += self.ar[(l, j)] * d[(i + p - 1 - l / k, l % k)]
+        if p > 0 {
+            d.rows_mut(0, p).copy_from(&self.initial);
+            for (i, &r) in indices.iter().enumerate() {
+                for j in 0..k {
+                    let mut v = self.innov[(r, j)];
+                    for l in 0..self.ar.nrows() {
+                        v += self.ar[(l, j)] * d[(i + p - 1 - l / k, l % k)]
+                    }
+                    d[(i + p, j)] = v
                 }
-                if !v.is_finite() {
-                    return Err("unstable sieve");
-                }
-                d[(i + p, j)] = v
             }
         }
-        let series = |j: usize| {
-            let mut y = vec![0.];
-            for v in d.column(j).iter() {
-                y.push(y.last().unwrap() + v)
+        for (j, series) in std::iter::once(&mut u.y).chain(&mut u.x).enumerate() {
+            series[0] = 0.;
+            for i in 0..series.len() - 1 {
+                let change = if p == 0 {
+                    self.innov[(indices[i], j)]
+                } else {
+                    d[(i, j)]
+                };
+                series[i + 1] = series[i] + change;
+                if !series[i + 1].is_finite() {
+                    return Err("nonfinite bootstrap series");
+                }
             }
-            y
-        };
-        Ok(Unit {
-            start: 0,
-            y: series(0),
-            x: (1..k).map(series).collect(),
-        })
+        }
+        Ok(())
     }
 }
 /// The returned array contains lower-tail probabilities in values() order.
@@ -160,24 +180,30 @@ pub fn bootstrap(
     let t = generators[0].innov.nrows();
     let counts = (0..draws)
         .into_par_iter()
-        .map(|i| -> Result<[usize; 4]> {
-            let mut rng = Random(seed.wrapping_add(i as u64));
-            let mut indices = Vec::with_capacity(t);
-            while indices.len() < t {
-                let start = (rng.draw() * t as f64) as usize;
-                for j in 0..block.min(t - indices.len()) {
-                    indices.push((start + j) % t)
+        .map_init(
+            || {
+                let cols = if p == 0 {
+                    0
+                } else {
+                    generators[0].innov.ncols()
+                };
+                (vec![0; t], panel.clone(), M::zeros(t + p, cols))
+            },
+            |(indices, sample, scratch), i| -> Result<[usize; 4]> {
+                let mut rng = Random(seed.wrapping_add(i as u64));
+                for run in indices.chunks_mut(block) {
+                    let start = (rng.draw() * t as f64) as usize;
+                    for (j, index) in run.iter_mut().enumerate() {
+                        *index = (start + j) % t;
+                    }
                 }
-            }
-            let sample = Panel::new(
-                generators
-                    .iter()
-                    .map(|g| g.sample(&indices))
-                    .collect::<Result<Vec<_>>>()?,
-            )?;
-            let v = test(&sample, settings)?.values();
-            Ok(std::array::from_fn(|j| usize::from(v[j] <= target[j])))
-        })
+                for (generator, unit) in generators.iter().zip(&mut sample.0) {
+                    generator.sample(indices, unit, scratch)?;
+                }
+                let v = test(sample, settings)?.values();
+                Ok(std::array::from_fn(|j| usize::from(v[j] <= target[j])))
+            },
+        )
         .try_reduce(|| [0; 4], |a, b| Ok(std::array::from_fn(|i| a[i] + b[i])))?;
     Ok((
         observed,
